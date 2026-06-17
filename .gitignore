@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Local runtime data and personal records
+data/
+logs/
+*.log
+*.pid
+
+# Environment and credentials
+.env
+.env.*
+*.local
+!.env.example
+
+# Local helper environments and machine-specific scripts
+.venv/
+.venv-*/
+scripts/
+
+# Package manager logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# OS/editor files
+.DS_Store
