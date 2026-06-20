@@ -683,6 +683,131 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = SOURCE_TIMEOUT_MS
   }
 }
 
+async function fetchSourceWithTimeout(url, options = {}, timeoutMs = SOURCE_TIMEOUT_MS) {
+  try {
+    return await fetchWithTimeout(url, options, timeoutMs);
+  } catch (error) {
+    if (!canUseCurlProxyFallback(options)) throw error;
+
+    return fetchWithCurl(url, options, timeoutMs, error);
+  }
+}
+
+function canUseCurlProxyFallback(options = {}) {
+  const method = String(options.method || "GET").toUpperCase();
+
+  return (method === "GET" || method === "HEAD") && !options.body && hasProxyEnv();
+}
+
+function hasProxyEnv() {
+  const env = getRuntimeEnv();
+
+  return Boolean(env.https_proxy || env.HTTPS_PROXY || env.http_proxy || env.HTTP_PROXY);
+}
+
+async function fetchWithCurl(url, options = {}, timeoutMs = SOURCE_TIMEOUT_MS, originalError = null) {
+  await fsp.mkdir(TMP_DIR, { recursive: true });
+  const curlDir = await fsp.mkdtemp(path.join(TMP_DIR, "curl-"));
+  const headerPath = path.join(curlDir, "headers.txt");
+  const bodyPath = path.join(curlDir, "body.bin");
+  const method = String(options.method || "GET").toUpperCase();
+  const timeoutSeconds = Math.max(1, Math.ceil(timeoutMs / 1000));
+  const args = [
+    "-sS",
+    "-L",
+    "--connect-timeout",
+    String(Math.min(20, timeoutSeconds)),
+    "--max-time",
+    String(timeoutSeconds),
+    "-D",
+    headerPath,
+    "-o",
+    bodyPath,
+  ];
+
+  if (method !== "GET") args.push("-X", method);
+  for (const [key, value] of Object.entries(options.headers || {})) {
+    args.push("-H", `${key}: ${value}`);
+  }
+  args.push(url);
+
+  try {
+    await execFileAsync("curl", args, {
+      env: getCurlEnv(),
+      maxBuffer: 1024 * 1024,
+      timeout: timeoutMs + 5_000,
+    });
+
+    const rawHeaders = await fsp.readFile(headerPath, "utf8").catch(() => "");
+    const body = await fsp.readFile(bodyPath).catch(() => Buffer.alloc(0));
+
+    return new FileResponse(parseCurlHeaders(rawHeaders), body);
+  } catch (curlError) {
+    const cause = curlError.stderr || curlError.message || "";
+    const prefix = originalError?.message ? `${originalError.message}; ` : "";
+    throw new Error(`${prefix}curl proxy fallback failed: ${String(cause).slice(0, 500)}`);
+  } finally {
+    await fsp.rm(curlDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+function getCurlEnv() {
+  const env = getRuntimeEnv();
+  const httpProxy = env.http_proxy || env.HTTP_PROXY || "";
+  const httpsProxy = env.https_proxy || env.HTTPS_PROXY || httpProxy;
+  const noProxy = env.no_proxy || env.NO_PROXY || "";
+
+  return {
+    ...process.env,
+    http_proxy: httpProxy,
+    https_proxy: httpsProxy,
+    no_proxy: noProxy,
+    HTTP_PROXY: env.HTTP_PROXY || httpProxy,
+    HTTPS_PROXY: env.HTTPS_PROXY || httpsProxy,
+    NO_PROXY: env.NO_PROXY || noProxy,
+  };
+}
+
+function parseCurlHeaders(rawHeaders) {
+  const blocks = rawHeaders
+    .split(/\r?\n\r?\n/)
+    .map((block) => block.trim())
+    .filter((block) => /^HTTP\//i.test(block));
+  const lastBlock = blocks[blocks.length - 1] || "";
+  const lines = lastBlock.split(/\r?\n/).filter(Boolean);
+  const status = Number(lines[0]?.match(/\s(\d{3})\s?/)?.[1] || 0);
+  const headers = new Map();
+
+  for (const line of lines.slice(1)) {
+    const separatorIndex = line.indexOf(":");
+    if (separatorIndex <= 0) continue;
+    headers.set(line.slice(0, separatorIndex).trim().toLowerCase(), line.slice(separatorIndex + 1).trim());
+  }
+
+  return { status, headers };
+}
+
+class FileResponse {
+  constructor({ status, headers }, body) {
+    this.status = status || 0;
+    this.headers = {
+      get(name) {
+        return headers.get(String(name).toLowerCase()) || null;
+      },
+    };
+    this.ok = this.status >= 200 && this.status < 300;
+    this.body = body;
+  }
+
+  async text() {
+    return this.body.toString("utf8");
+  }
+
+  async arrayBuffer() {
+    return this.body.buffer.slice(this.body.byteOffset, this.body.byteOffset + this.body.byteLength);
+  }
+}
+
 function extractMessageContent(message) {
   const content = message?.content;
 
@@ -752,7 +877,7 @@ async function loadSourceText(source) {
 }
 
 async function loadUrlText(source) {
-  const response = await fetchWithTimeout(source);
+  const response = await fetchSourceWithTimeout(source);
 
   if (!response.ok) {
     throw new Error(`Could not fetch URL (${response.status}).`);
@@ -822,7 +947,7 @@ async function searchArxiv(query) {
       sortBy: "relevance",
       sortOrder: "descending",
     });
-    const response = await fetchWithTimeout(`${ARXIV_API_URL}?${params.toString()}`);
+    const response = await fetchSourceWithTimeout(`${ARXIV_API_URL}?${params.toString()}`);
 
     if (!response.ok) continue;
 
@@ -837,7 +962,7 @@ async function searchArxiv(query) {
 
 async function loadArxivPaperById(arxivId) {
   const params = new URLSearchParams({ id_list: arxivId });
-  const response = await fetchWithTimeout(`${ARXIV_API_URL}?${params.toString()}`);
+  const response = await fetchSourceWithTimeout(`${ARXIV_API_URL}?${params.toString()}`);
 
   if (response.ok) {
     const parsed = xmlParser.parse(await response.text());
@@ -873,7 +998,7 @@ async function loadArxivEntry(entry, fallbackId = "") {
 }
 
 async function extractPdfUrl(url) {
-  const response = await fetchWithTimeout(url);
+  const response = await fetchSourceWithTimeout(url);
 
   if (!response.ok) {
     throw new Error(`Could not fetch PDF (${response.status}).`);
@@ -1099,9 +1224,14 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function getModelConfig() {
+function getRuntimeEnv() {
   const appEnv = readEnvFile(path.resolve(__dirname, ".env.local"));
-  const merged = { ...appEnv, ...process.env };
+
+  return { ...appEnv, ...process.env };
+}
+
+function getModelConfig() {
+  const merged = getRuntimeEnv();
 
   return {
     apiKey: merged.PAPER_READER_API_KEY || merged.AZURE_OPENAI_API_KEY || merged.OPENAI_API_KEY || "",
